@@ -1,13 +1,13 @@
 import { NextResponse } from 'next/server'
 import { supabase } from '@/lib/supabase'
-import { pendingTransactions, registeredNodes } from '@/lib/state'
+import { registeredNodes } from '@/lib/state'
 import { mineBlock } from '@/lib/blockchain'
 
 async function propagateBlock(block: any) {
   for (const node of registeredNodes) {
     try {
-      // Usamos fetch con timeout para no bloquear el hilo si un nodo está caído
-      await fetch(`${node}/blocks/receive`, {
+      const cleanUrl = node.replace(/\/$/, '');
+      await fetch(`${cleanUrl}/blocks/receive`, {
         method: 'POST',
         headers: { 
           'Content-Type': 'application/json',
@@ -15,84 +15,116 @@ async function propagateBlock(block: any) {
         },
         body: JSON.stringify({ bloque: block }),
       })
-      console.log(`Bloque propagado a: ${node}`)
+      console.log(`[PROPAGACIÓN] Bloque enviado a: ${cleanUrl}`);
     } catch (error) {
-      console.error(`Error propagando bloque a ${node}:`, error)
+      console.error(`[PROPAGACIÓN] Falló el envío a ${node}:`, (error as any).message);
     }
   }
 }
 
-export async function POST() {
+async function handleMining() {
   try {
-    // 1. Verificar si hay transacciones pendientes
-    if (pendingTransactions.length === 0) {
-      return NextResponse.json(
-        { error: 'No hay transacciones pendientes para minar' },
-        { status: 400 }
-      )
+    // 1. BUSCAR TRANSACCIÓN EN LA BASE DE DATOS (No en la RAM)
+    const { data: pendingTx, error: txError } = await supabase
+      .from('black_pending_transactions')
+      .select('*')
+      .order('creado_en', { ascending: true })
+      .limit(1)
+      .maybeSingle();
+
+    if (txError) throw new Error(`Error buscando pendientes: ${txError.message}`);
+
+    let tx;
+    let isRealTransaction = false;
+
+    if (pendingTx) {
+      // Usamos la transacción que guardamos con el POST exitoso
+      tx = { 
+        persona_id: pendingTx.persona_id,
+        institucion_id: pendingTx.institucion_id,
+        programa_id: pendingTx.programa_id,
+        titulo_obtenido: pendingTx.titulo_obtenido,
+        fecha_inicio: pendingTx.fecha_inicio,
+        fecha_fin: pendingTx.fecha_fin
+      };
+      isRealTransaction = true;
+      console.log(`[ÉXITO] Minando desde DB: "${tx.titulo_obtenido}"`);
+    } else {
+      // Bloque de mantenimiento con UUIDs válidos (Ceros en formato UUID)
+      tx = {
+          persona_id: "00000000-0000-0000-0000-000000000000",
+          institucion_id: "00000000-0000-0000-0000-000000000000",
+          programa_id: "00000000-0000-0000-0000-000000000000",
+          titulo_obtenido: "Bloque de Mantenimiento",
+          fecha_inicio: new Date().toISOString().split('T')[0],
+          fecha_fin: new Date().toISOString().split('T')[0]
+      };
+      console.log("[AVISO] No hay pendientes en DB. Usando bloque de mantenimiento.");
     }
 
-    // 2. Obtener la última transacción (FIFO)
-    const tx = pendingTransactions[0]
-
-    // 3. Obtener el último bloque de Supabase para vincular la cadena
-    const { data: lastBlock, error: lastError } = await supabase
+    // 2. Obtener el último bloque para encadenar
+    const { data: lastBlock } = await supabase
       .from('grados')
       .select('*')
-      .order('indice', { ascending: false }) // Ordenar por índice para obtener el más reciente
+      .order('indice', { ascending: false })
       .limit(1)
-      .maybeSingle()
+      .maybeSingle();
 
-    if (lastError && lastError.code !== 'PGRST116') {
-      return NextResponse.json({ error: lastError.message }, { status: 500 })
-    }
+    const previousHash = lastBlock ? lastBlock.hash_actual : '0';
+    const nextIndex = lastBlock ? (Number(lastBlock.indice) + 1) : 1;
 
-    // 4. Definir valores para el nuevo bloque
-    const previousHash = lastBlock ? lastBlock.hash_actual : '0'
-    const nextIndex = lastBlock ? (Number(lastBlock.indice) + 1) : 1
-
-    // 5. Preparar datos para el minado (Proof of Work)
+    // 3. Preparar y Minar
     const blockData = {
       ...tx,
       indice: nextIndex,
       hash_anterior: previousHash,
-      firmado_por: `Nodo_Next_${process.env.NODE_NAME || 'default'}`,
-    }
+      firmado_por: `Juan NODO 3`, 
+    };
 
-    // Ejecutar el algoritmo de minado (SHA256 con dificultad)
-    const { hash, nonce } = mineBlock(blockData, previousHash)
+    console.log(`[MINANDO] Bloque #${nextIndex}...`);
+    const { hash, nonce } = mineBlock(blockData, previousHash);
 
-    // 6. Crear el objeto final del bloque
     const newBlock = {
       ...blockData,
       hash_actual: hash,
       nonce: nonce,
       creado_en: new Date().toISOString(),
+    };
+
+    // 4. Guardar en la tabla oficial de 'grados'
+    const { error: insertError } = await supabase.from('grados').insert([newBlock]);
+    if (insertError) throw new Error(`Error al insertar bloque: ${insertError.message}`);
+
+    // 5. SI MINAMOS UNA REAL, BORRARLA DE LA TABLA DE PENDIENTES
+    if (isRealTransaction && pendingTx) {
+      await supabase.from('black_pending_transactions').delete().eq('id', pendingTx.id);
+      console.log("[LIMPIEZA] Transacción eliminada de pendientes en DB.");
     }
 
-    // 7. Persistencia: Guardar en Supabase
-    const { error: insertError } = await supabase
-      .from('grados')
-      .insert([newBlock])
-    
-    if (insertError) {
-      console.error("Error al insertar en Supabase:", insertError.message)
-      return NextResponse.json({ error: insertError.message }, { status: 500 })
-    }
+    // 6. Propagar
+    propagateBlock(newBlock).catch(console.error);
 
-    // 8. Limpiar la transacción minada de la lista de pendientes
-    pendingTransactions.shift()
-
-    // 9. Propagación: Avisar a los demás nodos de la red
-    // No usamos 'await' aquí para responder rápido al cliente mientras se propaga en segundo plano
-    propagateBlock(newBlock).catch(console.error)
-
-    return NextResponse.json({
-      message: 'Bloque minado exitosamente',
-      bloque: newBlock,
-    })
-
+    return newBlock;
   } catch (err: any) {
-    return NextResponse.json({ error: 'Error interno del servidor', details: err.message }, { status: 500 })
+    console.error("[MINADO ERROR]:", err.message);
+    throw err;
+  }
+}
+
+export async function POST() {
+  try {
+    const block = await handleMining();
+    return NextResponse.json({ message: 'Bloque minado exitosamente', bloque: block });
+  } catch (err: any) {
+    return NextResponse.json({ error: err.message }, { status: 500 });
+  }
+}
+
+export async function GET() {
+  try {
+    const block = await handleMining();
+    return NextResponse.json({ message: 'Bloque minado vía GET', bloque: block });
+  } catch (err: any) {
+    return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }
